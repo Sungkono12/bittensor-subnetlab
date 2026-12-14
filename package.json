@@ -1,0 +1,1 @@
+{"description":"Incentive-mechanism simulator and anti-gaming test harness for Bittensor subnet designers","license":"MIT","name":"subnetlab","private":true,"scripts":{"demo":"node cli.mjs","test":"node --test"},"type":"module","version":"0.1.0"}
