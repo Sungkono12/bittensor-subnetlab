@@ -16,13 +16,19 @@ Built for the **2026 Bittensor Global Hackathon**, Track 2: Developer Tools
 ```bash
 node cli.mjs                  # compare all five scenarios
 node cli.mjs --scenario mixed # one scenario in detail
-node cli.mjs --json           # machine-readable output
-node --test                   # 10 unit tests
+node cli.mjs --clip 0.05      # tighter consensus clip cap
+node cli.mjs --sweep          # clip-cap sweep: sybil share vs Gini vs top share
+node cli.mjs --import examples/sample-matrix.csv   # analyse a real score matrix
+node cli.mjs --import examples/sample-matrix.json --json
+node cli.mjs --report --import examples/sample-matrix.csv > report.md
+node --test                   # 16 unit tests
 ```
 
 Open `index.html` in a browser (or serve the folder) for the dashboard:
-pick a scenario, set miner/validator counts, see incentive shares, Gini,
-sybil share and detection flags.
+pick a scenario, set miner/validator counts and the clip cap, see incentive
+shares, Gini, sybil share and detection flags, view the clip-cap sweep chart,
+import a CSV/JSON score matrix, and download a one-page mechanism report.
+Live demo: https://sungkono12.github.io/bittensor-subnetlab/
 
 ## Scenarios
 
@@ -54,13 +60,33 @@ of incentives in the sybil scenario and **23.9%** under mixed attacks,
 while the honest network's top miner earns 7.3% — exactly the kind of
 number a designer wants before launch, not after.
 
+## Importing a real matrix
+
+CSV (header row, one row per validator) or JSON
+(`{"miners":[{"id","quality","fingerprint","sybil"}], "validators":[{"id","stake"}], "matrix":[[…]]}`,
+or a bare 2-D array). See `examples/`. Stake weighting, consensus clipping
+and all detectors apply exactly as in the simulator; when miner quality is
+absent it is estimated from mean validator scores and disclosed in output.
+
+## What the sweep shows (default seed, mixed attacks)
+
+| Clip cap | Gini | Top share | Sybil share |
+|---:|---:|---:|---:|
+| 0.02–0.03 | 0.002 | 3.5% | 17.2% |
+| 0.04 | 0.113 | 4.0% | 20.0% |
+| 0.05 | 0.190 | 5.0% | 23.9% |
+| ≥0.06 | 0.195 | 5.4% | 23.9% |
+
+A cap only bites when it is near the natural top share; caps below
+1/miners are infeasible and clamp to an equal split. That is a design
+decision a subnet owner should make with numbers, not folklore — which is
+the point of the tool.
+
 ## Roadmap
 
-- Import a real score/weight matrix (CSV/JSON) from a live subnet and run
-  the same detectors on it
-- Sweep clip cap / scoring parameters and chart sybil share vs. honest Gini
 - Validator bond/dividend approximation
-- Export a one-page mechanism report (Markdown/PDF) for subnet proposals
+- Scoring-formula sweep (quality exponent, latency weight)
+- Taostats/metagraph export importer for live subnets
 
 ## License
 

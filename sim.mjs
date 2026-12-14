@@ -96,6 +96,9 @@ export function aggregate(network, matrix, { clipCap = 0.35 } = {}) {
   // clipCap; the excess is redistributed pro-rata to uncapped miners.
   const sum = raw.reduce((a, b) => a + b, 0) || 1;
   let shares = raw.map((s) => s / sum);
+  // A cap below 1/n is infeasible (shares must sum to 1); the tightest
+  // feasible cap is an equal split, so clamp instead of diverging.
+  clipCap = Math.max(clipCap, 1 / miners.length);
   for (let iter = 0; iter < miners.length; iter++) {
     const over = shares.map((s, i) => [s, i]).filter(([s]) => s > clipCap);
     if (!over.length) break;
@@ -191,4 +194,161 @@ export function compareScenarios(opts = {}) {
       flags: r.flags.map((f) => `${f.type}: ${f.detail}`),
     };
   });
+}
+
+// ---------- Import a real score/weight matrix (CSV or JSON) ----------
+// CSV format (header row + one row per validator):
+//   validator,miner-0,miner-1,miner-2
+//   validator-0,0.81,0.42,0.17
+// A headerless numeric CSV is also accepted (ids are generated).
+// JSON format: {"miners":[{"id":"miner-0","quality":0.9,"fingerprint":"fp-a"}],
+//   "validators":[{"id":"validator-0","stake":1.2}], "matrix":[[0.81,0.42]]}
+// or a bare 2-D array of numbers. Quality/fingerprint/stake are optional;
+// when quality is absent it is estimated from the mean validator score so
+// the collusion detector still has a baseline (disclosed in the result).
+export function parseMatrixCSV(text) {
+  const rows = text.trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    .map((l) => l.split(",").map((c) => c.trim()));
+  if (!rows.length) throw new Error("empty CSV");
+  const isNum = (c) => c !== "" && Number.isFinite(Number(c));
+  let minerIds, dataRows;
+  if (rows[0].slice(1).some((c) => !isNum(c))) {
+    minerIds = rows[0].slice(1);
+    dataRows = rows.slice(1);
+  } else {
+    minerIds = rows[0].map((_, i) => `miner-${i}`);
+    dataRows = rows;
+  }
+  if (!dataRows.length || !minerIds.length) throw new Error("CSV has no data rows");
+  const validators = [], matrix = [];
+  dataRows.forEach((row, vi) => {
+    const labelled = row.length === minerIds.length + 1 && !isNum(row[0]);
+    const cells = labelled ? row.slice(1) : row;
+    if (cells.length !== minerIds.length)
+      throw new Error(`CSV row ${vi + 1} has ${cells.length} scores, expected ${minerIds.length}`);
+    validators.push({ id: labelled ? row[0] : `validator-${vi}`, stake: 1, role: "imported" });
+    matrix.push(cells.map((c) => {
+      const n = Number(c);
+      if (!Number.isFinite(n) || n < 0) throw new Error(`invalid score "${c}" in CSV row ${vi + 1}`);
+      return n;
+    }));
+  });
+  return { miners: minerIds.map((id) => ({ id })), validators, matrix };
+}
+
+export function parseMatrixJSON(text) {
+  const data = JSON.parse(text);
+  if (Array.isArray(data)) {
+    const matrix = data;
+    validateMatrix(matrix);
+    return {
+      miners: matrix[0].map((_, i) => ({ id: `miner-${i}` })),
+      validators: matrix.map((_, i) => ({ id: `validator-${i}`, stake: 1, role: "imported" })),
+      matrix,
+    };
+  }
+  const matrix = data.matrix || data.scores || data.weights;
+  if (!matrix) throw new Error("JSON must contain a matrix/scores/weights 2-D array");
+  validateMatrix(matrix);
+  const miners = (data.miners || matrix[0].map((_, i) => ({ id: `miner-${i}` })))
+    .map((m, i) => (typeof m === "string" ? { id: m } : { id: m.id || `miner-${i}`, ...m }));
+  const validators = (data.validators || matrix.map((_, i) => ({ id: `validator-${i}` })))
+    .map((v, i) => (typeof v === "string"
+      ? { id: v, stake: 1, role: "imported" }
+      : { id: v.id || `validator-${i}`, stake: v.stake ?? 1, role: "imported" }));
+  if (miners.length !== matrix[0].length) throw new Error("miners length does not match matrix columns");
+  if (validators.length !== matrix.length) throw new Error("validators length does not match matrix rows");
+  return { miners, validators, matrix };
+}
+
+function validateMatrix(matrix) {
+  if (!Array.isArray(matrix) || !matrix.length || !Array.isArray(matrix[0]) || !matrix[0].length)
+    throw new Error("matrix must be a non-empty 2-D array");
+  const width = matrix[0].length;
+  matrix.forEach((row, i) => {
+    if (!Array.isArray(row) || row.length !== width) throw new Error(`matrix row ${i} is not length ${width}`);
+    row.forEach((n) => { if (!Number.isFinite(n) || n < 0) throw new Error(`invalid score ${n} in matrix row ${i}`); });
+  });
+}
+
+export function parseImportedMatrix(text) {
+  const t = text.trim();
+  return t.startsWith("{") || t.startsWith("[") ? parseMatrixJSON(t) : parseMatrixCSV(t);
+}
+
+export function analyzeImported(input, { clipCap = 0.35 } = {}) {
+  const parsed = typeof input === "string" ? parseImportedMatrix(input) : input;
+  validateMatrix(parsed.matrix);
+  const qualityEstimated = parsed.miners.some((m) => m.quality == null);
+  const miners = parsed.miners.map((m, mi) => ({
+    id: m.id, sybil: Boolean(m.sybil),
+    fingerprint: m.fingerprint || `fp-imported-${mi}`,
+    quality: m.quality ?? (parsed.matrix.reduce((a, row) => a + row[mi], 0) / parsed.matrix.length),
+  }));
+  const network = { miners, validators: parsed.validators };
+  const shares = aggregate(network, parsed.matrix, { clipCap });
+  const { flags, sybilShare } = detect(network, parsed.matrix, shares);
+  return {
+    source: "imported", miners: miners.length, validators: parsed.validators.length,
+    clipCap, qualityEstimated,
+    gini: gini(shares.map((s) => s.share)),
+    topShare: shares[0]?.share ?? 0, sybilShare, flags, shares,
+  };
+}
+
+// ---------- Clip-cap sweep: what does the consensus cap buy you? ----------
+// For each cap, re-run the scenario (or imported matrix) and report the
+// sybil share, honest inequality (Gini) and top share, so a designer can
+// pick a cap on evidence instead of folklore.
+export const DEFAULT_CAPS = [0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.1, 0.15, 0.35];
+export function sweepClipCap(scenario = "mixed", opts = {}, caps = DEFAULT_CAPS) {
+  return caps.map((clipCap) => {
+    const r = runScenario(scenario, { ...opts, clipCap });
+    return { clipCap, gini: +r.gini.toFixed(3), topSharePct: +(r.topShare * 100).toFixed(1),
+      sybilSharePct: +(r.sybilShare * 100).toFixed(1), flags: r.flags.length };
+  });
+}
+export function sweepImported(input, caps = DEFAULT_CAPS) {
+  return caps.map((clipCap) => {
+    const r = analyzeImported(input, { clipCap });
+    return { clipCap, gini: +r.gini.toFixed(3), topSharePct: +(r.topShare * 100).toFixed(1),
+      sybilSharePct: +(r.sybilShare * 100).toFixed(1), flags: r.flags.length };
+  });
+}
+
+// ---------- One-page mechanism report (Markdown) ----------
+export function reportMarkdown({ title = "SubnetLab mechanism report", comparison, sweep, imported } = {}) {
+  const lines = [`# ${title}`, "",
+    "Generated by SubnetLab — deterministic, offline incentive-mechanism stress test.", ""];
+  if (comparison) {
+    lines.push("## Scenario comparison", "",
+      "| Scenario | Gini | Top share | Sybil share | Flags |", "|---|---:|---:|---:|---:|");
+    for (const r of comparison)
+      lines.push(`| ${r.label} | ${r.gini} | ${r.topSharePct}% | ${r.sybilSharePct}% | ${r.flags.length} |`);
+    lines.push("");
+    for (const r of comparison) for (const f of r.flags) lines.push(`- **${r.label}** — ${f}`);
+    lines.push("");
+  }
+  if (sweep) {
+    lines.push("## Clip-cap sweep (mixed attacks)", "",
+      "| Clip cap | Gini | Top share | Sybil share |", "|---:|---:|---:|---:|");
+    for (const r of sweep) lines.push(`| ${r.clipCap} | ${r.gini} | ${r.topSharePct}% | ${r.sybilSharePct}% |`);
+    lines.push("", "Lower caps compress the top earner but can also lift a sybil cluster's",
+      "relative share; pick the cap where sybil share and Gini are both acceptable.", "");
+  }
+  if (imported) {
+    lines.push("## Imported matrix analysis", "",
+      `${imported.validators} validators × ${imported.miners} miners, clip cap ${imported.clipCap}` +
+      (imported.qualityEstimated ? " (miner quality estimated from mean scores)" : "") + ".",
+      "", `Gini ${imported.gini.toFixed(3)} · top share ${(imported.topShare * 100).toFixed(1)}% · ` +
+      `sybil share ${(imported.sybilShare * 100).toFixed(1)}%`, "");
+    for (const f of imported.flags) lines.push(`- [${f.severity}] ${f.type}: ${f.detail}`);
+    if (!imported.flags.length) lines.push("- No attacks detected.");
+    lines.push("");
+  }
+  lines.push("## Limits", "",
+    "Design-time model, not a Yuma Consensus replica: no bonds, dividends,",
+    "tempo dynamics or real stake distribution. Compare mechanism choices",
+    "under identical attacks before committing to a testnet deployment.", "");
+  return lines.join("\n");
 }

@@ -4,63 +4,148 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SubnetLab — Bittensor incentive simulator</title>
+<meta name="description" content="Stress-test a Bittensor subnet incentive mechanism before launch: simulate weight-copying, sybil and colluding actors, import a real score matrix, and sweep the consensus clip cap.">
 <style>
   body{font-family:system-ui,sans-serif;margin:2rem auto;max-width:960px;padding:0 1rem;background:#0b1020;color:#e8ecf8}
-  h1{font-size:1.6rem} .sub{color:#9fb0d8}
-  .controls{display:flex;gap:.75rem;flex-wrap:wrap;margin:1rem 0}
-  select,button,input{background:#16204a;color:#e8ecf8;border:1px solid #33448a;border-radius:.5rem;padding:.5rem .75rem}
+  h1{font-size:1.6rem;margin-bottom:.2rem} h2{font-size:1.1rem;margin-top:2rem}
+  .sub{color:#9fb0d8} .controls{display:flex;gap:.75rem;flex-wrap:wrap;margin:1rem 0;align-items:end}
+  select,button,input,textarea{background:#16204a;color:#e8ecf8;border:1px solid #33448a;border-radius:.5rem;padding:.5rem .75rem}
+  textarea{width:100%;min-height:6rem;font-family:ui-monospace,monospace;font-size:.8rem}
   table{width:100%;border-collapse:collapse;margin:1rem 0}
   th,td{padding:.45rem .6rem;border-bottom:1px solid #26336e;text-align:left}
   .bar{height:.7rem;background:#3b82f6;border-radius:.35rem;min-width:2px}
+  .bar.sybil{background:#e11d63}
   .flag{background:#3a1630;border:1px solid #8a2f5e;border-radius:.5rem;padding:.6rem .8rem;margin:.4rem 0}
   .ok{background:#123324;border-color:#1f7a4d}
   .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:.75rem}
   .card{background:#121a3d;border:1px solid #26336e;border-radius:.75rem;padding:.8rem}
   .card b{font-size:1.3rem;display:block}
+  .legend{color:#9fb0d8;font-size:.85rem} .err{color:#fda4af}
+  footer{color:#9fb0d8;font-size:.85rem;margin:2rem 0}
 </style>
 </head>
 <body>
 <h1>SubnetLab</h1>
 <p class="sub">Stress-test a Bittensor subnet incentive mechanism before launch: simulate honest,
-weight-copying, sybil and colluding actors, then see who actually gets paid.</p>
+weight-copying, sybil and colluding actors, import a real score matrix, sweep the consensus
+clip cap — then see who actually gets paid. Deterministic, offline, no wallet, no TAO.</p>
 <div class="controls">
   <label>Scenario <select id="scenario"></select></label>
   <label>Miners <input id="miners" type="number" value="24" min="4" max="200"></label>
   <label>Validators <input id="validators" type="number" value="9" min="1" max="64"></label>
+  <label>Clip cap <span id="clipVal">0.35</span><br>
+    <input id="clip" type="range" min="0.02" max="0.5" step="0.01" value="0.35"></label>
   <button id="run">Run simulation</button>
+  <button id="report">Download report (.md)</button>
 </div>
 <div class="cards" id="cards"></div>
 <div id="flags"></div>
 <table><thead><tr><th>Miner</th><th>Quality</th><th>Incentive share</th><th></th></tr></thead>
 <tbody id="rows"></tbody></table>
+
+<h2>Clip-cap sweep</h2>
+<p class="legend">Same attacks, different consensus caps. A tighter cap compresses the top earner
+and — in the mixed scenario — cuts the sybil cluster's take from 23.9% toward an equal split.
+Caps below 1/miners are infeasible and clamp to equal shares.</p>
+<div id="sweep"></div>
+
+<h2>Import a real score matrix</h2>
+<p class="legend">Paste or upload a validator × miner score matrix as CSV
+(<code>validator,miner-0,miner-1…</code>) or JSON
+(<code>{"miners":[…],"validators":[…],"matrix":[[…]]}</code>).
+The same detectors run on it locally — nothing leaves your browser.</p>
+<textarea id="importText" placeholder="validator,miner-0,miner-1,miner-2&#10;validator-0,0.82,0.61,0.44&#10;validator-1,0.82,0.61,0.44"></textarea>
+<div class="controls">
+  <input id="importFile" type="file" accept=".csv,.json,.txt">
+  <button id="importBtn">Analyse imported matrix</button>
+  <button id="sampleBtn">Load sample (weight-copy)</button>
+  <span class="err" id="importErr"></span>
+</div>
+<div class="cards" id="importCards"></div>
+<div id="importFlags"></div>
+<table><thead><tr><th>Miner</th><th>Quality</th><th>Incentive share</th><th></th></tr></thead>
+<tbody id="importRows"></tbody></table>
+
+<footer>Built for the 2026 Bittensor Global Hackathon, Track 2: Developer Tools &amp; Infrastructure.
+Design-time model, not a Yuma Consensus replica — see README for limits. MIT licensed.</footer>
 <script type="module">
-import { SCENARIOS, runScenario } from "./sim.mjs";
-const sel = document.getElementById("scenario");
+import { SCENARIOS, analyzeImported, compareScenarios, reportMarkdown, runScenario, sweepClipCap } from "./sim.mjs";
+const $ = (id) => document.getElementById(id);
+const sel = $("scenario");
 for (const [key, def] of Object.entries(SCENARIOS)) {
   const o = document.createElement("option"); o.value = key; o.textContent = def.label; sel.append(o);
 }
 sel.value = "mixed";
-function render() {
-  const r = runScenario(sel.value, {
-    miners: Number(document.getElementById("miners").value),
-    validators: Number(document.getElementById("validators").value),
-  });
-  document.getElementById("cards").innerHTML = [
-    ["Miners", r.miners], ["Validators", r.validators],
-    ["Gini", r.gini.toFixed(3)],
-    ["Top share", (r.topShare * 100).toFixed(1) + "%"],
-    ["Sybil share", (r.sybilShare * 100).toFixed(1) + "%"],
-  ].map(([k, v]) => `<div class="card">${k}<b>${v}</b></div>`).join("");
-  document.getElementById("flags").innerHTML = r.flags.length
+const opts = () => ({ miners: Number($("miners").value), validators: Number($("validators").value),
+  clipCap: Number($("clip").value) });
+
+function cards(el, r) {
+  el.innerHTML = [["Miners", r.miners], ["Validators", r.validators],
+    ["Gini", r.gini.toFixed(3)], ["Top share", (r.topShare * 100).toFixed(1) + "%"],
+    ["Sybil share", (r.sybilShare * 100).toFixed(1) + "%"]]
+    .map(([k, v]) => `<div class="card">${k}<b>${v}</b></div>`).join("");
+}
+function flags(el, r) {
+  el.innerHTML = r.flags.length
     ? r.flags.map(f => `<div class="flag">[${f.severity}] ${f.type}: ${f.detail}</div>`).join("")
-    : `<div class="flag ok">No attacks detected in this scenario.</div>`;
-  document.getElementById("rows").innerHTML = r.shares.slice(0, 15).map(s =>
+    : `<div class="flag ok">No attacks detected.</div>`;
+}
+function rows(el, r) {
+  el.innerHTML = r.shares.slice(0, 15).map(s =>
     `<tr><td>${s.id}${s.sybil ? " (sybil)" : ""}</td><td>${s.quality.toFixed(2)}</td>` +
     `<td>${(s.share * 100).toFixed(1)}%</td>` +
-    `<td style="width:40%"><div class="bar" style="width:${Math.min(100, s.share * 400)}%"></div></td></tr>`).join("");
+    `<td style="width:40%"><div class="bar${s.sybil ? " sybil" : ""}" style="width:${Math.min(100, s.share * 400)}%"></div></td></tr>`).join("");
 }
-document.getElementById("run").addEventListener("click", render);
+function sweepChart() {
+  const data = sweepClipCap(sel.value, opts());
+  const W = 920, H = 220, pad = 44, maxY = Math.max(...data.map(d => Math.max(d.sybilSharePct, d.topSharePct)), 10) * 1.15;
+  const x = (i) => pad + i * (W - pad * 2) / (data.length - 1);
+  const y = (v) => H - pad - v / maxY * (H - pad * 2);
+  const line = (key, color) => `<polyline fill="none" stroke="${color}" stroke-width="2.5" points="` +
+    data.map((d, i) => `${x(i)},${y(d[key])}`).join(" ") + `"/>` +
+    data.map((d, i) => `<circle cx="${x(i)}" cy="${y(d[key])}" r="3.5" fill="${color}"><title>cap ${d.clipCap}: ${d[key]}%</title></circle>`).join("");
+  $("sweep").innerHTML =
+    `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Clip cap sweep chart">` +
+    `<line x1="${pad}" y1="${H - pad}" x2="${W - pad}" y2="${H - pad}" stroke="#33448a"/>` +
+    line("sybilSharePct", "#e11d63") + line("topSharePct", "#3b82f6") +
+    data.map((d, i) => `<text x="${x(i)}" y="${H - pad + 18}" fill="#9fb0d8" font-size="11" text-anchor="middle">${d.clipCap}</text>`).join("") +
+    `<text x="${pad}" y="18" fill="#e11d63" font-size="12">— sybil share %</text>` +
+    `<text x="${pad + 130}" y="18" fill="#3b82f6" font-size="12">— top share %</text>` +
+    `<text x="${W / 2}" y="${H - 4}" fill="#9fb0d8" font-size="11" text-anchor="middle">consensus clip cap</text></svg>` +
+    `<table><thead><tr><th>Clip cap</th><th>Gini</th><th>Top share</th><th>Sybil share</th><th>Flags</th></tr></thead><tbody>` +
+    data.map(d => `<tr><td>${d.clipCap}</td><td>${d.gini}</td><td>${d.topSharePct}%</td><td>${d.sybilSharePct}%</td><td>${d.flags}</td></tr>`).join("") +
+    `</tbody></table>`;
+}
+function render() {
+  const r = runScenario(sel.value, opts());
+  cards($("cards"), r); flags($("flags"), r); rows($("rows"), r); sweepChart();
+}
+$("clip").addEventListener("input", () => { $("clipVal").textContent = Number($("clip").value).toFixed(2); render(); });
+$("run").addEventListener("click", render);
 sel.addEventListener("change", render);
+$("report").addEventListener("click", () => {
+  const md = reportMarkdown({ comparison: compareScenarios(opts()), sweep: sweepClipCap(sel.value, opts()) });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([md], { type: "text/markdown" }));
+  a.download = "subnetlab-report.md"; a.click(); URL.revokeObjectURL(a.href);
+});
+$("sampleBtn").addEventListener("click", () => {
+  $("importText").value = "validator,miner-0,miner-1,miner-2,miner-3,miner-4,miner-5\n" +
+    "validator-0,0.82,0.61,0.44,0.30,0.55,0.21\nvalidator-1,0.82,0.61,0.44,0.30,0.55,0.21\n" +
+    "validator-2,0.79,0.58,0.47,0.33,0.52,0.24\nvalidator-3,0.85,0.64,0.41,0.28,0.58,0.19";
+  $("importBtn").click();
+});
+$("importFile").addEventListener("change", async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  $("importText").value = await f.text(); $("importBtn").click();
+});
+$("importBtn").addEventListener("click", () => {
+  $("importErr").textContent = "";
+  try {
+    const r = analyzeImported($("importText").value, opts());
+    cards($("importCards"), r); flags($("importFlags"), r); rows($("importRows"), r);
+  } catch (err) { $("importErr").textContent = err.message; }
+});
 render();
 </script>
 </body>
